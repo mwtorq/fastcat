@@ -95,6 +95,63 @@ def event_has_results(conn, event_number):
         return False
 
 
+# Tries per calendar day before the day is reported as failed.
+CALENDAR_DAY_ATTEMPTS = 3
+
+
+def create_chrome_driver():
+    """Start a fresh headless Chrome session for calendar pages."""
+    chrome_options = Options()
+    chrome_options.add_argument("--headless")
+    chrome_options.add_argument("--disable-gpu")
+    chrome_options.add_argument("--no-sandbox")
+    chrome_options.add_argument("--disable-dev-shm-usage")
+    chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+    chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    chrome_options.add_experimental_option('useAutomationExtension', False)
+    chrome_options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+    driver = webdriver.Chrome(options=chrome_options)
+    driver.set_page_load_timeout(60)
+    return driver
+
+
+def quit_driver_quietly(driver):
+    """Close Chrome without raising if it is already dead."""
+    if driver is None:
+        return
+    try:
+        driver.quit()
+    except Exception:
+        pass
+
+
+def driver_is_alive(driver):
+    """Return True if the Selenium session still accepts commands."""
+    if driver is None:
+        return False
+    try:
+        _ = driver.title
+        return True
+    except Exception:
+        return False
+
+
+def ensure_driver(driver):
+    """Return a live Chrome session, restarting if the previous one died."""
+    if driver_is_alive(driver):
+        return driver
+    quit_driver_quietly(driver)
+    print("      Restarting headless browser...", flush=True)
+    return create_chrome_driver()
+
+
+def scrape_calendar_day(driver, current_date):
+    """Load one calendar day and return event_number -> details."""
+    driver = ensure_driver(driver)
+    driver.get(build_calendar_url(current_date))
+    return driver, extract_event_numbers_from_page(driver, current_date)
+
+
 def build_calendar_url(date):
     """Build the AKC Event Calendar URL for a specific date"""
     urlday = date.strftime('%Y-%m-%d')
@@ -884,9 +941,10 @@ def extract_event_numbers_from_page(driver, target_date):
             print(f"      Debug: No event_data returned from JavaScript extraction", flush=True)
         
     except Exception as e:
-        print(f"      Error extracting event numbers: {e}", flush=True)
-        import traceback
-        traceback.print_exc()
+        # Raise so the caller retries this date with a new browser. Returning an
+        # empty dict here made a crashed browser look like a day with no events.
+        print(f"      Could not read this calendar day: {e}", flush=True)
+        raise
     
     return event_data_dict
 
@@ -1490,20 +1548,9 @@ def scrape_and_import_date_range(start_date_str, end_date_str):
     total_days = (end_date - start_date).days + 1
     print(f"Total days to scrape: {total_days}\n")
     
-    # Set up headless browser
-    chrome_options = Options()
-    chrome_options.add_argument("--headless")
-    chrome_options.add_argument("--disable-gpu")
-    chrome_options.add_argument("--no-sandbox")
-    chrome_options.add_argument("--disable-dev-shm-usage")
-    chrome_options.add_argument("--disable-blink-features=AutomationControlled")
-    chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    chrome_options.add_experimental_option('useAutomationExtension', False)
-    chrome_options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-    
     print("Launching headless browser...", flush=True)
-    driver = webdriver.Chrome(options=chrome_options)
-    
+    driver = None
+    failed_days = []
     all_event_numbers = {}  # Dict to track event_number -> date found
     current_date = start_date
     processed_days = 0
@@ -1511,17 +1558,32 @@ def scrape_and_import_date_range(start_date_str, end_date_str):
     try:
         # Step 1: Collect all event numbers from calendar
         print("\n[STEP 1] Collecting event numbers from calendar...", flush=True)
+        driver = create_chrome_driver()
         while current_date <= end_date:
             processed_days += 1
-            url = build_calendar_url(current_date)
-            
-            print(f"[{processed_days}/{total_days}] Scraping {current_date.strftime('%Y-%m-%d')}...", end=' ', flush=True)
-            
-            try:
-                driver.get(url)
-                event_data_dict = extract_event_numbers_from_page(driver, current_date)
-                
-                # Track event numbers with the date and details they were found on
+            day_label = current_date.strftime('%Y-%m-%d')
+            print(f"[{processed_days}/{total_days}] Scraping {day_label}...", end=' ', flush=True)
+
+            event_data_dict = None
+            last_error = None
+            for attempt in range(CALENDAR_DAY_ATTEMPTS):
+                try:
+                    driver, event_data_dict = scrape_calendar_day(driver, current_date)
+                    last_error = None
+                    break
+                except Exception as e:
+                    last_error = e
+                    quit_driver_quietly(driver)
+                    driver = None
+                    if attempt < CALENDAR_DAY_ATTEMPTS - 1:
+                        print("      Retrying this date with a new browser...", flush=True)
+                        time.sleep(5)
+
+            if event_data_dict is None:
+                failed_days.append(day_label)
+                if last_error:
+                    print(f"      Giving up on {day_label} after {CALENDAR_DAY_ATTEMPTS} tries.", flush=True)
+            else:
                 event_date_str = current_date.strftime('%m/%d/%Y')
                 for event_num, event_details in event_data_dict.items():
                     if event_num not in all_event_numbers:
@@ -1534,15 +1596,20 @@ def scrape_and_import_date_range(start_date_str, end_date_str):
                             'state': event_details.get('state', ''),
                             'location': event_details.get('location', '')
                         }
-                
                 print(f"Found {len(event_data_dict)} event(s)", flush=True)
-                
-            except Exception as e:
-                print(f"Error: {e}", flush=True)
-            
+                # Recycle Chrome after each day so a crash cannot wipe the rest of the range.
+                quit_driver_quietly(driver)
+                driver = None
+
             current_date += timedelta(days=1)
             time.sleep(1)
-        
+
+        if failed_days:
+            print(
+                f"\nWARNING: Calendar scrape failed on {len(failed_days)} day(s): {', '.join(failed_days)}",
+                flush=True
+            )
+
         print(f"\nTotal unique event numbers collected: {len(all_event_numbers)}", flush=True)
         
         # Step 2: Check which events already have results
@@ -1609,6 +1676,12 @@ def scrape_and_import_date_range(start_date_str, end_date_str):
         
         if not new_event_numbers:
             print("\nNo new events to process. Exiting.", flush=True)
+            if failed_days:
+                print(
+                    f"However, {len(failed_days)} calendar day(s) failed. Exiting with error so the gap is not treated as success.",
+                    flush=True
+                )
+                sys.exit(1)
             return
         
         # Step 3: Scrape results for new events and import
@@ -1800,13 +1873,21 @@ def scrape_and_import_date_range(start_date_str, end_date_str):
         print(f"  Results imported: {results_imported}", flush=True)
         print(f"  Errors: {errors}", flush=True)
         print(f"  Events skipped (already exist): {skipped_count}", flush=True)
+
+        if failed_days:
+            print(
+                f"\nImported available events, but {len(failed_days)} calendar day(s) failed: {', '.join(failed_days)}",
+                flush=True
+            )
+            sys.exit(1)
         
     except Exception as e:
         print(f"\nError occurred: {e}", flush=True)
         import traceback
         traceback.print_exc()
+        sys.exit(1)
     finally:
-        driver.quit()
+        quit_driver_quietly(driver)
         conn.close()
         print("\nBrowser closed. Database connection closed.", flush=True)
 
