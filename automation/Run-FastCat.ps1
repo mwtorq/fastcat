@@ -11,8 +11,12 @@
     MPHAvg and Ranking for every row in the table on each statement. The import
     inserts one row at a time, so leaving the trigger on makes even a small import
     take days. The trigger ignores the inserted/deleted rows and just calls
-    sp_UpdateMPHAvgAndRanking, so disabling it for the import and calling that
-    procedure once afterwards produces identical values.
+    sp_UpdateMPHAvgAndRanking, so the trigger is disabled for the import and the
+    values are recalculated once afterwards.
+
+    That procedure takes over five hours on 1.5 million rows, which pushed the job
+    past the scheduled task's 8-hour limit. recompute_rankings.py produces the same
+    values in a few minutes and updates only the rows that changed.
 
     Shared helpers live outside this repo because all three result-collection repos
     use them. Override the location with the RESULTS_AUTOMATION_HOME environment
@@ -31,7 +35,7 @@ param(
     [string]$EndDate,
     [switch]$SkipHtmlArchive,
     [switch]$SkipRankingRecompute,
-    [int]$RecomputeTimeoutSeconds = 21600,
+    [int]$RecomputeTimeoutSeconds = 3600,
     [switch]$DryRun
 )
 
@@ -80,32 +84,47 @@ try {
         throw "Could not disable sAKC.$Trigger; refusing to import, because with it enabled each inserted row recomputes the whole table."
     }
 
+    # Runs while the trigger is off: the update would otherwise fire the trigger and
+    # start the five-hour procedure this replaces.
+    function Update-Rankings {
+        param([Parameter(Mandatory)][string]$Name)
+        if (-not (Invoke-Step -Name $Name -Exe $py -WorkingDirectory $Repo `
+                    -Arguments @('recompute_rankings.py', '--timeout', $RecomputeTimeoutSeconds))) {
+            Request-Attention 'The MPHAvg/Ranking recompute failed, so those columns are stale for newly imported rows. With the ranking trigger disabled, run: python recompute_rankings.py'
+        }
+    }
+
     try {
         Invoke-Step -Name 'Scrape calendar and import new event results' `
             -Exe $py -WorkingDirectory $Repo `
             -Arguments @('scrape_and_import_fastcat.py', '--start', $StartDate, '--end', $EndDate) | Out-Null
+
+        # Recalculate before the four-hour search below, so the main import is ranked
+        # even if that search is interrupted.
+        $resultsAfterScrape = Get-DbCount -Python $py -Server $Server -Database $Database -Query 'SELECT COUNT(*) FROM sAKC.Results'
+        if (-not $SkipRankingRecompute) {
+            Update-Rankings -Name 'Recompute MPHAvg and Ranking'
+        }
+
+        # Calendar discovery misses events that never appear on the AKC Event Calendar
+        # (often still 'Pending App Processing' even after results are posted).
+        $discoverYears = @((Get-Date).Year, (Get-Date).AddYears(-1).Year) -join ','
+        Invoke-Step -Name 'Import Fast CAT results missing from the calendar' `
+            -Exe $py -WorkingDirectory $Repo `
+            -Arguments @('import_unlisted_fastcat.py', '--discover-years', $discoverYears) | Out-Null
     }
     finally {
-        # Recompute while the trigger is still off: the procedure updates sAKC.Results
-        # itself, which would otherwise re-fire the very trigger being replaced.
         $resultsAfterImport = Get-DbCount -Python $py -Server $Server -Database $Database -Query 'SELECT COUNT(*) FROM sAKC.Results'
-        $newRows = if ($null -ne $resultsAfterImport -and $null -ne $resultsBefore) { $resultsAfterImport - $resultsBefore } else { $null }
 
         if ($SkipRankingRecompute) {
             Write-Log 'Skipping the MPHAvg/Ranking recompute by request; those columns are now stale.' 'WARN'
-            Request-Attention 'Ranking recompute was skipped, so sAKC.Results MPHAvg and Ranking are stale. Run EXEC sAKC.sp_UpdateMPHAvgAndRanking when convenient.'
+            Request-Attention 'Ranking recompute was skipped, so sAKC.Results MPHAvg and Ranking are stale. With the ranking trigger disabled, run: python recompute_rankings.py'
         }
-        elseif ($newRows -eq 0) {
-            Write-Log 'No new result rows, so no ranking recompute is needed.'
+        elseif ($null -ne $resultsAfterScrape -and $resultsAfterImport -eq $resultsAfterScrape) {
+            Write-Log 'No result rows were added after the last recompute, so it is not repeated.'
         }
         else {
-            $howMany = if ($null -eq $newRows) { 'an unknown number of' } else { $newRows }
-            Write-Log "Imported $howMany new result rows; recomputing MPHAvg and Ranking once for the whole table."
-            if (-not (Invoke-DbStatement -Python $py -Server $Server -Database $Database -TimeoutSeconds $RecomputeTimeoutSeconds `
-                        -Statement 'EXEC sAKC.sp_UpdateMPHAvgAndRanking' `
-                        -Description 'Recomputed MPHAvg and Ranking')) {
-                Request-Attention 'The MPHAvg/Ranking recompute failed, so those columns are stale for newly imported rows. Run EXEC sAKC.sp_UpdateMPHAvgAndRanking manually.'
-            }
+            Update-Rankings -Name 'Recompute MPHAvg and Ranking after the missing-event search'
         }
 
         if (-not (Invoke-DbStatement -Python $py -Server $Server -Database $Database -TimeoutSeconds 120 `

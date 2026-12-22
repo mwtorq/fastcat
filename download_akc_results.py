@@ -79,10 +79,8 @@ def build_results_url(event_number):
     params = f"?action=event_info&comp_type=FCAT&status=RSLT&int_ref=1&event_number={event_number}&cde_comp_group=FCAT"
     return BASE_URL + params
 
-def download_result_file(event_number, event_name, event_date, year, output_folder, max_retries=2):
-    """Download result file for a single event with retry logic"""
-    url = build_results_url(event_number)
-    
+def result_filename(event_number, event_name, year):
+    """File name used in the AKCResults folder for one event"""
     # Create safe filename
     safe_event_name = "".join(c for c in event_name if c.isalnum() or c in (' ', '-', '_')).strip()[:50]
     if not safe_event_name:
@@ -95,8 +93,13 @@ def download_result_file(event_number, event_name, event_date, year, output_fold
         filename = f"{event_number}_{safe_event_name}.html"
     
     # Remove any invalid filename characters
-    filename = "".join(c for c in filename if c.isalnum() or c in (' ', '-', '_', '.')).strip()
-    filepath = os.path.join(output_folder, filename)
+    return "".join(c for c in filename if c.isalnum() or c in (' ', '-', '_', '.')).strip()
+
+
+def download_result_file(event_number, event_name, event_date, year, output_folder, max_retries=2):
+    """Download result file for a single event with retry logic"""
+    url = build_results_url(event_number)
+    filepath = os.path.join(output_folder, result_filename(event_number, event_name, year))
     
     # Skip if file already exists
     if os.path.exists(filepath):
@@ -175,7 +178,21 @@ def main():
             print("No events found in database.", flush=True)
             return
         
-        print(f"Found {len(events)} events to download", flush=True)
+        print(f"Found {len(events)} events in the database", flush=True)
+
+        # One folder listing instead of a file check and a half-second pause per
+        # event: with 20,000 events already saved, those pauses took three hours.
+        saved = {name.lower() for name in os.listdir(output_folder)}
+        already_saved = len(events)
+        events = [
+            event for event in events
+            if result_filename(event['EventNumber'], event['EventName'], event['Year']).lower() not in saved
+        ]
+        already_saved -= len(events)
+        print(f"Already saved: {already_saved}. To download: {len(events)}", flush=True)
+        if not events:
+            print("Nothing new to download.", flush=True)
+            return
         
         # Download files
         print("\n" + "-" * 80, flush=True)
